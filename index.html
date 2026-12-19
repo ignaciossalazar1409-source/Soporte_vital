@@ -265,7 +265,7 @@ const levelName = l => l==="all" ? "Todos los niveles" : LV[l];
 /* ---- inicio ---- */
 function home(){
   S=null; clearInterval(timer);
-  const keep = (document.getElementById("smat")||{}).value || "";
+  const keep = (document.getElementById("sname")||{}).value || "";
   const t = TOPICS[0];
   const imgs = t.questions.filter(q=>q.img).length;
   app.innerHTML = `
@@ -277,12 +277,13 @@ function home(){
       <li>Durante el examen no se indica si una respuesta es correcta. Puedes cambiar tus respuestas, moverte entre preguntas y marcar las que quieras revisar.</li>
       <li>Al finalizar verás tu calificación y la retroalimentación de cada pregunta.</li>
       <li>Se aprueba con 80% o más. Las preguntas sin responder cuentan como incorrectas.</li>
+      <li>Tu resultado se guarda automáticamente y lo ve tu instructor. Sólo puedes presentar el examen una vez.</li>
       <li>No cierres ni recargues la página: perderías tu avance.</li>
     </ul>
     ${startBlock()}
   </section>`;
   paintAdmin();
-  const inp = document.getElementById("smat");
+  const inp = document.getElementById("sname");
   if (inp && keep) { inp.value = keep; document.getElementById("startbtn").disabled = false; }
   if (inp && inp.focus) inp.focus({preventScroll:true});
 }
@@ -396,7 +397,7 @@ function results(){
   app.innerHTML = `
     <div class="result">
       <h2>${S.topic.name}</h2>
-      <p style="margin:0;color:var(--soft)">${fmtDate(S.date)} · Tiempo: ${fmt(S.end-S.t0)}</p>
+      <p style="margin:0;color:var(--soft)"><strong style="color:var(--ink)">${esc(S.name)}</strong> · ${esc(S.mat)} · Grupo ${esc(S.grp)}<br>${fmtDate(S.date)} · Tiempo: ${fmt(S.end-S.t0)}</p>
       <div class="big">${pct}%<small> · ${okN} de ${N} correctas</small></div>
       <span class="verdict ${pass?"ok":"bad"}">${pass?"Aprobado":"No aprobado"} (mínimo 80%)</span>
       <h3 style="margin:0 0 8px;font-size:1rem">Por nivel</h3><div class="brk">${byL}</div>
@@ -428,7 +429,7 @@ app.addEventListener("click", e=>{
     case "home": return home();
     case "retrysave": return saveResult();
     case "admdel": case "admcopy": case "admrefresh": return admAct(b);
-    case "begin": { if (dbState!=="ready") return; start(TOPICS[0].id, "all"); S.name = ""; S.mat = ""; S.date = new Date(); return; }
+    case "begin": { if (dbState!=="ready") return; const v = id => document.getElementById(id).value.trim(); const n=v("sname"), m=v("smat"), g=v("sgrp"); if (!n||!m||!g) return; start(TOPICS[0].id, "all"); S.name=n; S.mat=m; S.grp=g; S.date=new Date(); return; }
     case "prev": S.i=Math.max(0,S.i-1); S.confirm=false; return render();
     case "next": S.i=Math.min(S.items.length-1,S.i+1); S.confirm=false; return render();
     case "check": S.items[S.i].checked=true; return render();
@@ -461,14 +462,50 @@ const lb=document.getElementById("lb");
 lb.addEventListener("click",()=>{lb.hidden=true});
 document.addEventListener("keydown",e=>{ if(e.key==="Escape") lb.hidden=true; });
 
-app.addEventListener("input", e => { if (e.target.id === "smat") document.getElementById("startbtn").disabled = !e.target.value.trim(); });
-app.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.id === "smat") { e.preventDefault(); document.getElementById("startbtn").click(); } });
+app.addEventListener("input", e => { if (["sname","smat","sgrp"].includes(e.target.id)) document.getElementById("startbtn").disabled = !["sname","smat","sgrp"].every(i=>document.getElementById(i).value.trim()); });
+app.addEventListener("keydown", e => { if (e.key === "Enter" && ["sname","smat","sgrp"].includes(e.target.id)) { e.preventDefault(); document.getElementById("startbtn").click(); } });
 if (window.addEventListener) window.addEventListener("beforeunload", e => { if (S && !S.done) { e.preventDefault(); e.returnValue = ""; } });
 
-let dbState = "ready", PREV = null;
-function startBlock(){ return '<button class="btn" id="startbtn" data-act="begin">Comenzar examen</button>'; }
-function saveHtml(){ return ""; }
-function saveResult(){}
+/* ===== Envío del resultado a Google Sheets ===== */
+const ENDPOINT = "https://script.google.com/macros/s/AKfycbzBbHTeD2cQ4PxmjgptTxX-K9mkMwunIL_w362SkSmdZMISJn-JnIFUKTeSG84EFr9cWg/exec";
+let dbState = ENDPOINT.indexOf("https://script.google.com/") === 0 ? "ready" : "noconfig", PREV = null;
+const RUN_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+function startBlock(){
+  if (dbState==="noconfig") return '<p class="notice bad">Falta configurar el enlace de Google Sheets en este archivo (variable ENDPOINT).</p><button class="btn" id="startbtn" disabled>Comenzar examen</button>';
+  return '<p class="meta">Antes de comenzar, llena tus datos. Tu resultado se enviará con ellos a tu instructor.</p>'+
+    '<label class="field">Nombre completo<input id="sname" type="text" autocomplete="name" maxlength="80" placeholder="Nombre(s) y apellidos"></label>'+
+    '<label class="field">Matrícula<input id="smat" type="text" autocomplete="off" maxlength="40" placeholder="Tu matrícula"></label>'+
+    '<label class="field">Grupo<input id="sgrp" type="text" autocomplete="off" maxlength="30" placeholder="Ej. 3A"></label>'+
+    '<button class="btn" id="startbtn" data-act="begin" disabled>Comenzar examen</button>';
+}
+function packAnswers(){
+  return S.items.map(x=>{
+    const q=x.q, qi=S.topic.questions.indexOf(q);
+    if (q.t==="single"||q.t==="multi") return {qi, s:x.sel.map(i=>x.opts[i].text)};
+    if (q.t==="match") return {qi, m:x.ans.map(a=>a>=0?x.rights[a]:null)};
+    return {qi, o:x.ord.slice()};
+  });
+}
+function saveHtml(){
+  if (!S) return "";
+  if (S.save==="saving") return '<p class="notice">Enviando tu resultado…</p>';
+  if (S.save==="ok") return '<p class="notice ok">Tu resultado quedó registrado a nombre de <strong>'+esc(S.name)+'</strong>. Calificación registrada: <strong>'+esc(S.official)+'%</strong>.</p>';
+  if (S.save==="dup") return '<p class="notice bad">Ya existe un resultado registrado con esa matrícula para este examen. Avisa a tu instructor.</p>';
+  return '<p class="notice bad">No se pudo enviar tu resultado. Revisa tu conexión y toca el botón. No cierres esta página.</p><button class="btn" data-act="retrysave">Reintentar envío</button>';
+}
+function paintSave(){ const el=document.getElementById("savestat"); if(el) el.innerHTML=saveHtml(); }
+async function saveResult(){
+  if (!S || !S.done) return;
+  S.save="saving"; paintSave();
+  try{
+    const r = await fetch(ENDPOINT, { method:"POST", body: JSON.stringify({ exam:S.topic.id, name:S.name, id:S.mat, group:S.grp, run:RUN_ID, secs:Math.round((S.end-S.t0)/1000), a:packAnswers() }) });
+    const j = await r.json();
+    if (j.ok){ S.official=j.pct; S.save="ok"; }
+    else if (j.error==="dup") S.save="dup";
+    else S.save="err";
+  }catch(e){ S.save="err"; }
+  paintSave();
+}
 function paintAdmin(){}
 
 home();
